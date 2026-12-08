@@ -1,0 +1,16 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime job data (uploads / reconstructions) created by the web app
+/data/
+
+# Temporary verification artifacts from the sample generator
+samples/cases/*/_verify_*.sqlite
+
+# OS / editor
+.DS_Store
+*.swp

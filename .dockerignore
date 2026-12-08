@@ -1,0 +1,13 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+*.sqlite.tmp
+.DS_Store
+.git/
+.gitignore
+README.md
+REPORT.md
+tests/

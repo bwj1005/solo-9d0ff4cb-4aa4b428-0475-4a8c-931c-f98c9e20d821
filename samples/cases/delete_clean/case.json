@@ -1,0 +1,15 @@
+{
+  "id": "delete_clean",
+  "title": "误删样例（WAL 完整）",
+  "description": "主库停在 2026-12-06；WAL 含 C1 早班新增、C2 中班新增、C3 误删 12-07 记录、C4 补录共四笔完整提交。恢复目标为第 2 笔提交（误删前，18 条巡检记录）。",
+  "main_file": "main.db",
+  "wal_file": "crash.wal",
+  "story": "值班员误按日期清理删除了 2026-12-07 全天 10 条巡检记录",
+  "expected": {
+    "expected_commits": 4,
+    "expected_issue": null,
+    "recommended_commit": 2,
+    "recommended_rows": 18,
+    "story": "值班员误按日期清理删除了 2026-12-07 全天 10 条巡检记录"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "corrupt_tail",
+  "title": "WAL 尾部校验损坏样例",
+  "description": "C3 之后追加一个完整帧，但页数据中一个字节被翻转（介质损坏/篡改），累计校验和失败。工具应在该帧偏移处标出首处校验损坏，仅列出 C1/C2/C3。",
+  "main_file": "main.db",
+  "wal_file": "crash.wal",
+  "story": "WAL 尾帧内容损坏，校验和不匹配",
+  "expected": {
+    "expected_commits": 3,
+    "expected_issue": "checksum_mismatch",
+    "recommended_commit": 2,
+    "recommended_rows": 18,
+    "first_bad_offset": 37128,
+    "story": "WAL 尾帧内容损坏，校验和不匹配"
+  }
+}

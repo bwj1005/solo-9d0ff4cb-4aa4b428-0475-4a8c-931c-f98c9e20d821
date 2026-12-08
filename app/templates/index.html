@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%230f6b7a'/%3E%3Ctext x='50' y='68' font-size='52' text-anchor='middle' fill='white' font-family='monospace' font-weight='bold'%3EW%3C/text%3E%3C/svg%3E">
+  <title>巡检记录 WAL 崩溃恢复台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <div class="brand">
+      <span class="brand-mark">WAL</span>
+      <div>
+        <h1>巡检记录 · SQLite WAL 提交恢复台</h1>
+        <p class="subtitle">从崩溃残留的 SQLite WAL 中标出首处损坏/截断，挑选误删前的完整提交，预览并导出可单独打开的数据库</p>
+      </div>
+    </div>
+    <a class="docs-link" href="https://www.sqlite.org/walformat.html" target="_blank" rel="noopener noreferrer">WAL 格式参考 ↗</a>
+  </div>
+</header>
+
+<main class="container">
+
+  {% if error %}
+  <div class="banner banner-error">{{ error }}</div>
+  {% endif %}
+
+  <!-- ============ Step 1: input ============ -->
+  <section class="card" id="input-card">
+    <h2><span class="step-no">1</span>上传配套的主库与 WAL</h2>
+    <p class="hint">
+      适用前提：崩溃后这段 WAL <strong>尚未 checkpoint 回写主库</strong>，主库是最近一次检查点的映像。
+      服务端只按字节读取原件并在新文件上重建，<strong>上传的原件保持原样</strong>。
+    </p>
+
+    <form id="analyze-form" enctype="multipart/form-data">
+      <div class="upload-grid">
+        <label class="dropzone" id="main-drop" for="main-input">
+          <input type="file" name="main" id="main-input"
+                 accept=".db,.sqlite,.sqlite3,.db3" required>
+          <div class="dz-icon" aria-hidden="true">🗄️</div>
+          <div class="dz-title">主库文件</div>
+          <div class="dz-sub">崩溃前检查点留下的 <code>main.db</code></div>
+          <div class="dz-file" id="main-file-label">未选择文件</div>
+        </label>
+        <label class="dropzone" id="wal-drop" for="wal-input">
+          <input type="file" name="wal" id="wal-input"
+                 accept=".wal,.wal2,.log,.bin" required>
+          <div class="dz-icon" aria-hidden="true">📜</div>
+          <div class="dz-title">WAL 日志文件</div>
+          <div class="dz-sub">崩溃留下的 <code>main.db-wal</code></div>
+          <div class="dz-file" id="wal-file-label">未选择文件</div>
+        </label>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary" id="analyze-btn">上传并逐帧校验</button>
+        <span class="form-error" id="form-error" role="alert"></span>
+      </div>
+    </form>
+
+    <div class="samples">
+      <h3>没有现场文件？载入随附样例（均由真实 SQLite 生成）</h3>
+      <div class="sample-grid">
+        {% for c in cases %}
+        <article class="sample-card">
+          <div class="sample-title">{{ c.title }}</div>
+          <p class="sample-desc">{{ c.description }}</p>
+          <div class="sample-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-sample="{{ c.id }}">一键分析样例</button>
+            <a class="link-btn btn-sm" href="{{ url_for('sample_file', case_id=c.id, filename=c.main_file) }}" download>下载主库</a>
+            <a class="link-btn btn-sm" href="{{ url_for('sample_file', case_id=c.id, filename=c.wal_file) }}" download>下载 WAL</a>
+          </div>
+        </article>
+        {% else %}
+        <p class="hint">未发现样例目录 <code>samples/cases/</code>，可运行 <code>python3 samples/make_samples.py</code> 生成。</p>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ Results ============ -->
+  <section id="result-section" class="hidden" aria-live="polite">
+
+    <section class="card" id="wal-summary-card">
+      <h2>WAL 校验结论</h2>
+      <div id="issue-banner"></div>
+      <div class="meta-grid" id="wal-meta-grid"></div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step-no">2</span>选择一笔“通过校验的完整提交”</h2>
+      <p class="hint" id="commit-hint"></p>
+      <div class="commit-list" id="commit-list"></div>
+    </section>
+
+    <section class="card" id="preview-card">
+      <h2><span class="step-no">3</span>预览当时的巡检记录并下载</h2>
+      <div id="preview-empty" class="empty-state">
+        👈 在上方选择一笔提交，这里会展示该提交时点的巡检记录表；预览所用文件即下载文件。
+      </div>
+      <div id="preview-body" class="hidden">
+        <div class="preview-meta" id="preview-meta"></div>
+        <div class="table-wrap">
+          <table class="data-table" id="preview-table"></table>
+        </div>
+        <p class="table-note" id="preview-note"></p>
+        <div class="preview-actions">
+          <a class="btn btn-primary" id="download-btn" href="#" download>⬇ 下载与预览一致的 SQLite 文件</a>
+          <span class="hint">导出文件已回放进所选提交的全部帧，并规范化为普通（rollback-journal）SQLite，可单独用 sqlite3 / DB Browser 打开，无需 WAL 旁车文件。</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>WAL 帧扫描明细（偏移 / 页号 / 提交标记 / 校验）</summary>
+        <div class="table-wrap frame-wrap">
+          <table class="data-table frame-table" id="frame-table"></table>
+        </div>
+      </details>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>上传原件与任务信息（原件保持原样，可下载核对）</summary>
+        <div id="job-meta"></div>
+      </details>
+    </section>
+  </section>
+
+  <!-- ============ Methodology ============ -->
+  <section class="card methodology">
+    <h2>实现方式与适用边界</h2>
+    <div class="method-grid">
+      <div>
+        <h3>解析与定位</h3>
+        <ul>
+          <li>解析 32 字节 WAL 头（魔数、格式版本、页大小、checkpoint 序号、双 salt、头部校验和）。</li>
+          <li>按 <code>24B 帧头 + 页大小</code> 逐帧扫描，复算 SQLite 累计校验和（自动识别大端/小端字序）并核对 salt 纪元。</li>
+          <li>在<strong>第一处</strong>帧头截断、页镜像截断、salt 不符或校验和失败处停止，并给出字节偏移与帧号。</li>
+          <li>仅把带非零“提交库页数”标记的帧组计为完整提交；坏尾之前的未提交残帧不计入。</li>
+        </ul>
+      </div>
+      <div>
+        <h3>重建与导出</h3>
+        <ul>
+          <li>以主库页映像为底，按帧序把所选提交（含）之前的合法页镜像按页号覆盖，得到该时点的完整库。</li>
+          <li>按提交帧的库页数字段修正 SQLite 头页计数，并把文件格式版本从 WAL(2) 规范化为普通模式(1)。</li>
+          <li>预览与下载指向同一个重建文件，保证“所见即所下”；下载文件通过 <code>PRAGMA integrity_check</code> 与行数核对。</li>
+          <li>上传原件仅被读取字节，保存于任务目录，服务端从不用 SQLite 直接打开原件，避免触发其自动恢复/检查点。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container">
+    WAL Inspection Recovery · Flask + 纯标准库 WAL 解析 · 用于授权的巡检数据恢复演练与运维取证
+  </div>
+</footer>
+
+<div id="toast" class="toast hidden" role="status"></div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+services:
+  wal-recovery:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wal-inspection-recovery:1.0
+    container_name: wal-inspection-recovery
+    ports:
+      - "8000:8000"
+    environment:
+      # Job work dir (uploads + reconstructed files) persisted in a named volume.
+      - DATA_DIR=/app/data
+      # Shipped sample cases baked into the image; override to mount your own.
+      - SAMPLES_DIR=/app/samples/cases
+      - MAX_UPLOAD_BYTES=268435456
+    volumes:
+      - wal_recovery_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  wal_recovery_data:

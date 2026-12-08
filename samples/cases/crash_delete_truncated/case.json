@@ -1,0 +1,16 @@
+{
+  "id": "crash_delete_truncated",
+  "title": "误删 + WAL 截断样例（主样例）",
+  "description": "同一时间线：C3 误删提交完整落盘后，崩溃导致 C4 第一帧页镜像只写入四分之一，WAL 尾部截断。工具应在该帧标出首处截断，仅列出 C1/C2/C3；选第 2 笔可恢复误删前 18 条。",
+  "main_file": "main.db",
+  "wal_file": "crash.wal",
+  "story": "误删后崩溃，WAL 尾部帧写入不完整",
+  "expected": {
+    "expected_commits": 3,
+    "expected_issue": "truncated_frame_page",
+    "recommended_commit": 2,
+    "recommended_rows": 18,
+    "first_bad_offset": 37112,
+    "story": "误删后崩溃，WAL 尾部帧写入不完整"
+  }
+}
