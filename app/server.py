@@ -25,6 +25,7 @@ from flask import (
     send_from_directory,
 )
 
+from .index_repair import RepairReport, diagnose_database, repair_database
 from .inspect_db import count_inspection_rows, preview_database
 from .wal_recover import (
     WalAnalysis,
@@ -194,6 +195,28 @@ def create_app() -> Flask:
         tmp.replace(out)
         return out
 
+    def repair_dir(jd: Path, seq: int) -> Path:
+        """Per-commit directory holding the repaired copy and its report."""
+        d = jd / "repaired" / f"commit_{seq}"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def get_repair_report(jd: Path, seq: int) -> dict[str, Any] | None:
+        path = repair_dir(jd, seq) / "report.json"
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def save_repair_report(jd: Path, seq: int, report: RepairReport,
+                            download_url: str | None) -> dict[str, Any]:
+        payload = report.to_dict()
+        payload["download_url"] = download_url
+        repair_dir(jd, seq)  # ensure directory exists
+        (jd / "repaired" / f"commit_{seq}" / "report.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return payload
+
     # ------------------------------------------------------------------ routes
     @app.get("/healthz")
     def healthz() -> tuple[Any, int]:
@@ -293,6 +316,90 @@ def create_app() -> Flask:
             "truncated": preview.truncated,
             "download_url": f"/jobs/{job_id}/download/{seq}",
         })
+
+    @app.get("/api/jobs/<job_id>/repair/<int:seq>/diagnose")
+    def api_repair_diagnose(job_id: str, seq: int) -> Any:
+        """Read-only index/integrity diagnosis of a recovered database.
+
+        Always works on the recovered artifact (never on uploads); the
+        inspection table is scanned with indexes bypassed so missing index
+        entries cannot hide rows.
+        """
+        jd = job_dir(job_id)
+        analysis = load_analysis(jd)
+        try:
+            analysis.commit_by_seq(seq)
+        except KeyError:
+            return jsonify({"error": f"提交 #{seq} 不在“通过校验的完整提交”列表中，无法检修。"}), 404
+        try:
+            recovered = get_recovered_file(jd, seq, analysis)
+            diag = diagnose_database(recovered)
+        except Exception as exc:  # noqa: BLE001
+            app.logger.exception("repair diagnosis failed")
+            return jsonify({"error": f"完整性诊断失败：{type(exc).__name__}: {exc}"}), 500
+        payload = {
+            "job_id": job_id,
+            "seq": seq,
+            "diagnosis": diag.to_dict(),
+            "previous_report": get_repair_report(jd, seq),
+            "recovered_download_url": f"/jobs/{job_id}/download/{seq}",
+        }
+        return jsonify(payload)
+
+    @app.post("/api/jobs/<job_id>/repair/<int:seq>/run")
+    def api_repair_run(job_id: str, seq: int) -> Any:
+        """Rebuild indexes on a copy and run the release gates.
+
+        A repaired file is offered for download only when every gate passes;
+        the plain recovered artifact and its original download link are left
+        untouched in every outcome.
+        """
+        jd = job_dir(job_id)
+        analysis = load_analysis(jd)
+        try:
+            analysis.commit_by_seq(seq)
+        except KeyError:
+            return jsonify({"error": f"提交 #{seq} 不在“通过校验的完整提交”列表中，无法检修。"}), 404
+        try:
+            recovered = get_recovered_file(jd, seq, analysis)
+            work = repair_dir(jd, seq)
+            repaired_name = f"commit_{seq}_repaired.sqlite"
+            repaired_path, report = repair_database(
+                recovered, work, repaired_filename=repaired_name
+            )
+        except Exception as exc:  # noqa: BLE001
+            app.logger.exception("repair run failed")
+            return jsonify({"error": f"索引检修失败：{type(exc).__name__}: {exc}"}), 500
+
+        download_url = None
+        if repaired_path is not None:
+            download_url = f"/jobs/{job_id}/repaired-download/{seq}"
+        payload = save_repair_report(jd, seq, report, download_url)
+        payload["job_id"] = job_id
+        payload["seq"] = seq
+        payload["recovered_download_url"] = f"/jobs/{job_id}/download/{seq}"
+        return jsonify(payload)
+
+    @app.get("/jobs/<job_id>/repaired-download/<int:seq>")
+    def repaired_download(job_id: str, seq: int) -> Any:
+        """Serve the repaired copy; 404 unless all release gates had passed."""
+        jd = job_dir(job_id)
+        report = get_repair_report(jd, seq)
+        if not report or report.get("status") != "repaired" \
+                or not report.get("repaired_filename"):
+            abort(404)
+        path = jd / "repaired" / f"commit_{seq}" / report["repaired_filename"]
+        if not path.is_file():
+            abort(404)
+        meta = json.loads((jd / "meta.json").read_text(encoding="utf-8"))
+        base = Path(meta.get("original_main_name", "inspection_main.db")).stem
+        download_name = f"{base}_recovered_commit{seq:02d}_repaired.sqlite"
+        return send_file(
+            path,
+            as_attachment=True,
+            download_name=download_name,
+            mimetype="application/vnd.sqlite3",
+        )
 
     @app.get("/jobs/<job_id>/download/<int:seq>")
     def download(job_id: str, seq: int) -> Any:

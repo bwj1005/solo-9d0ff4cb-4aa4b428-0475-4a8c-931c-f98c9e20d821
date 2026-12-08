@@ -1,0 +1,13 @@
+{
+  "name": "wal-recovery-ui-checks",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Optional jsdom browser-level checks for the index repair UI; the Python unittest/e2e suites do not require Node.",
+  "type": "module",
+  "scripts": {
+    "test:ui": "node ui_repair_check.mjs"
+  },
+  "dependencies": {
+    "jsdom": "^24.1.0"
+  }
+}

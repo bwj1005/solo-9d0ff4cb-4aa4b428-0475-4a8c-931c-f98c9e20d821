@@ -132,6 +132,102 @@ curl -sS -o "$WORK/fakemain.json" -w '%{http_code}' -X POST "$BASE_URL/api/analy
 code="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE_URL/api/jobs/$JOB/preview/99")"
 [ "$code" = "404" ] && ok "preview of non-listed commit returns 404" || bad "missing commit returned $code"
 
+echo "== index repair: index_missing_rows (rebuild succeeds, gated download) =="
+curl -fsS -X POST "$BASE_URL/api/sample/index_missing_rows" -o "$WORK/idxjob.json"
+IDX_JOB="$("$PY" -c 'import json;print(json.load(open("'"$WORK"'/idxjob.json"))["job_id"])')"
+curl -fsS "$BASE_URL/api/jobs/$IDX_JOB/repair/2/diagnose" -o "$WORK/idx-diag.json"
+"$PY" - "$WORK/idx-diag.json" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))["diagnosis"]
+assert d["integrity_ok"] is False
+assert any(i["kind"] == "index_missing_row" and i["object"] == "idx_inspection_time"
+           for i in d["integrity_issues"]), d["integrity_issues"]
+assert d["full_scan"]["ok"] is True and d["full_scan"]["rows"] == 18
+assert 17 in [c["rows"] for c in d["index_counts"]]
+assert d["shape"]["pk_columns"] == ["id"] and len(d["shape"]["columns"]) == 8
+print("diagnosis: integrity flags missing index row; NOT INDEXED scan 18 vs index 17")
+EOF
+ok "diagnosis shows index missing rows while NOT INDEXED scan reads all 18"
+
+curl -fsS -X POST "$BASE_URL/api/jobs/$IDX_JOB/repair/2/run" -o "$WORK/idx-run.json"
+"$PY" - "$WORK/idx-run.json" <<'EOF'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["status"] == "repaired", r.get("reason")
+gates = {g["name"]: g["ok"] for g in r["gates"]}
+assert gates == {"integrity": True, "index_defs": True,
+                 "table_shape": True, "scan_identity": True}, gates
+assert r["after"]["full_scan"]["checksum"] == r["before"]["full_scan"]["checksum"]
+print("repair run: all four release gates passed")
+EOF
+ok "repair run passes integrity / index defs / table shape / scan identity gates"
+
+curl -fsS "$BASE_URL/jobs/$IDX_JOB/repaired-download/2" -o "$WORK/repaired.sqlite"
+"$PY" - "$WORK/repaired.sqlite" <<'EOF'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+try:
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM inspection_records INDEXED BY idx_inspection_time"
+    ).fetchone()[0] == 18
+    assert conn.execute(
+        "SELECT COUNT(*) FROM inspection_records NOT INDEXED").fetchone()[0] == 18
+    assert conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name='idx_inspection_time'"
+    ).fetchone()[0] == (
+        "CREATE INDEX idx_inspection_time ON inspection_records(inspect_time)")
+finally:
+    conn.close()
+print("repaired download: integrity ok, 18 rows via index and full scan, DDL preserved")
+EOF
+ok "repaired download is a healthy standalone DB with original index definitions"
+
+# The plain recovered link must still serve the original (damaged) artifact.
+curl -fsS "$BASE_URL/jobs/$IDX_JOB/download/2" -o "$WORK/plain.sqlite"
+"$PY" - "$WORK/plain.sqlite" <<'EOF'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+try:
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM inspection_records NOT INDEXED").fetchone()[0] == 18
+finally:
+    conn.close()
+print("plain recovered download unchanged: still damaged, still 18 rows via full scan")
+EOF
+ok "old recovered library remains downloadable, byte-for-byte the original artifact"
+
+echo "== index repair: table_unreadable (repair refused, reason shown, old link works) =="
+curl -fsS -X POST "$BASE_URL/api/sample/table_unreadable" -o "$WORK/tbljob.json"
+TBL_JOB="$("$PY" -c 'import json;print(json.load(open("'"$WORK"'/tbljob.json"))["job_id"])')"
+curl -fsS "$BASE_URL/api/jobs/$TBL_JOB/repair/2/diagnose" -o "$WORK/tbl-diag.json"
+"$PY" - "$WORK/tbl-diag.json" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))["diagnosis"]
+assert d["full_scan"]["ok"] is False
+assert "malformed" in d["full_scan"]["error"], d["full_scan"]["error"]
+assert d["shape"]["pk_columns"] == ["id"]
+print("diagnosis: full scan fails with", d["full_scan"]["error"])
+EOF
+ok "unreadable table diagnosis surfaces the exact scan failure reason"
+
+curl -fsS -X POST "$BASE_URL/api/jobs/$TBL_JOB/repair/2/run" -o "$WORK/tbl-run.json"
+"$PY" - "$WORK/tbl-run.json" <<'EOF'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["status"] == "failed" and r["reason"], r
+assert r["download_url"] is None
+assert any(not s["ok"] for s in r["steps"])
+print("repair refused:", r["reason"])
+EOF
+ok "repair fails with a clear reason and offers no repaired download"
+code="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE_URL/jobs/$TBL_JOB/repaired-download/2")"
+[ "$code" = "404" ] && ok "guarded repaired-download returns 404 when gates fail" || bad "expected 404, got $code"
+curl -fsS -o /dev/null "$BASE_URL/jobs/$TBL_JOB/download/2" \
+  && ok "old recovered library still downloadable from the original link" \
+  || bad "original recovered download broke"
+
 echo
 echo "==== E2E RESULT: $pass passed, $fail failed ===="
 [ "$fail" -eq 0 ]

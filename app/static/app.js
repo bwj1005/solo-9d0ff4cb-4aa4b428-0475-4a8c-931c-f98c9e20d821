@@ -2,7 +2,8 @@
 (function () {
   "use strict";
 
-  var state = { jobId: null, analysis: null, meta: null, sampleMeta: null, selectedSeq: null };
+  var state = { jobId: null, analysis: null, meta: null, sampleMeta: null,
+                selectedSeq: null, repairSeq: null };
 
   var ISSUE_LABELS = {
     bad_magic: "WAL 魔数非法",
@@ -128,6 +129,7 @@
     renderFrames(state.analysis);
     renderJobMeta();
     resetPreview();
+    resetRepair();
 
     $("result-section").scrollIntoView({ behavior: "smooth", block: "start" });
 
@@ -223,24 +225,36 @@
         else deltaHtml = '<span class="delta delta-flat">记录数不变</span>';
       }
       var recBadge = (rec === c.seq) ? '<span class="reco-badge">样例推荐恢复点</span>' : "";
-      return '<button type="button" class="commit-item" data-seq="' + c.seq + '">' +
-        '<div class="commit-seq">' + c.seq + "</div>" +
-        '<div class="commit-main">' +
-          '<div class="commit-line1">提交 #' + c.seq + " · " + c.frame_count + " 个帧 · 库页数 " + c.db_pages +
-            recBadge + ' <span class="pick-hint">点击预览 →</span></div>' +
-          '<div class="commit-line2">WAL 偏移 ' + c.start_offset_hex + " – " + c.end_offset_hex +
-            "（帧 " + c.first_frame + "–" + c.last_frame + "）" +
-            (c.table_name ? " · 表 " + esc(c.table_name) : "") + "</div>" +
-        "</div>" +
-        '<div class="commit-stats">' +
-          '<div class="row-count">' + (c.row_count === null || c.row_count === undefined ? "行数统计中不可用" : c.row_count + " 条记录") + "</div>" +
-          deltaHtml +
-        "</div>" +
-      "</button>";
+      // A wrapper (not a nested button) keeps the preview and index-repair
+      // entries as two separate, valid click targets.
+      return '<div class="commit-row">' +
+        '<button type="button" class="commit-item" data-seq="' + c.seq + '">' +
+          '<div class="commit-seq">' + c.seq + "</div>" +
+          '<div class="commit-main">' +
+            '<div class="commit-line1">提交 #' + c.seq + " · " + c.frame_count + " 个帧 · 库页数 " + c.db_pages +
+              recBadge + ' <span class="pick-hint">点击预览 →</span></div>' +
+            '<div class="commit-line2">WAL 偏移 ' + c.start_offset_hex + " – " + c.end_offset_hex +
+              "（帧 " + c.first_frame + "–" + c.last_frame + "）" +
+              (c.table_name ? " · 表 " + esc(c.table_name) : "") + "</div>" +
+          "</div>" +
+          '<div class="commit-stats">' +
+            '<div class="row-count">' + (c.row_count === null || c.row_count === undefined ? "行数统计中不可用" : c.row_count + " 条记录") + "</div>" +
+            deltaHtml +
+          "</div>" +
+        "</button>" +
+        '<button type="button" class="btn btn-secondary btn-sm repair-entry" data-repair-seq="' + c.seq +
+          '" title="在副本上做 SQLite 完整性检查并尝试重建索引">🛠 索引检修</button>' +
+      "</div>";
     }).join("");
 
     Array.prototype.forEach.call(list.querySelectorAll(".commit-item"), function (btn) {
       btn.addEventListener("click", function () { selectCommit(parseInt(btn.dataset.seq, 10)); });
+    });
+    Array.prototype.forEach.call(list.querySelectorAll(".repair-entry"), function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        openRepair(parseInt(btn.dataset.repairSeq, 10));
+      });
     });
   }
 
@@ -312,6 +326,209 @@
       '<p class="hint" style="margin-top:10px">服务端对原件只做字节读取（分析与重建均写入任务目录下的新文件），' +
       "因此原件大小与 SHA-256 在分析前后保持不变；可下载与上传时比对。</p>";
   }
+
+  // --------------------------------------------------------------- index repair
+  function resetRepair() {
+    state.repairSeq = null;
+    $("repair-card").hidden = true;
+    $("repair-head").innerHTML = "";
+    $("repair-diagnosis").innerHTML = "";
+    $("repair-result").className = "hidden";
+    $("repair-result").innerHTML = "";
+    $("repair-error").textContent = "";
+    Array.prototype.forEach.call(document.querySelectorAll(".repair-entry"), function (b) {
+      b.classList.remove("active");
+    });
+  }
+
+  async function openRepair(seq) {
+    if (!state.jobId) return;
+    state.repairSeq = seq;
+    Array.prototype.forEach.call(document.querySelectorAll(".repair-entry"), function (b) {
+      b.classList.toggle("active", parseInt(b.dataset.repairSeq, 10) === seq);
+    });
+    var card = $("repair-card");
+    card.hidden = false;
+    $("repair-result").className = "hidden";
+    $("repair-result").innerHTML = "";
+    $("repair-error").textContent = "";
+    $("repair-head").innerHTML =
+      '<span class="meta-pill">检修对象：提交 #' + seq + " 的恢复库副本</span>" +
+      '<a class="link-btn btn-sm" href="/jobs/' + state.jobId + '/download/' + seq +
+        '" download>原恢复库仍可从此下载（未改动）</a>';
+    $("repair-diagnosis").innerHTML = '<div class="empty-state">正在对恢复库做只读完整性诊断…</div>';
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+    try {
+      var data = await getJSON("/api/jobs/" + state.jobId + "/repair/" + seq + "/diagnose");
+      renderDiagnosis(data);
+    } catch (err) {
+      $("repair-diagnosis").innerHTML =
+        '<div class="issue-banner issue-bad"><div class="issue-title">诊断失败</div>' +
+        '<p class="issue-msg">' + esc(err.message) + "</p></div>";
+      toast(err.message, "error");
+    }
+  }
+
+  function renderDiagnosis(data) {
+    var d = data.diagnosis;
+    var html = "";
+
+    // -- integrity check --------------------------------------------------
+    if (d.integrity_ok) {
+      html += '<div class="issue-banner issue-ok"><div class="issue-title">✅ PRAGMA integrity_check = ok</div>' +
+        '<p class="issue-msg">SQLite 完整性检查未发现页结构或索引一致性问题。</p></div>';
+    } else {
+      html += '<div class="issue-banner issue-bad"><div class="issue-title">⚠️ SQLite 完整性检查发现 ' +
+        d.integrity_messages.length + ' 条问题（最多展示 100 条）</div></div>';
+      var issueChips = (d.integrity_issues || []).map(function (it) {
+        var label = {
+          index_missing_row: "索引漏记录",
+          index_wrong_entry_count: "索引条目数错误",
+          table_or_page: "表/页结构损坏",
+          other: "其他完整性问题"
+        }[it.kind] || it.kind;
+        return '<span class="issue-chip issue-chip-' + (it.kind.startsWith("index") ? "idx" : "page") + '">' +
+          esc(label) + (it.object ? ' · <code>' + esc(it.object) + "</code>" : "") + "</span>";
+      }).join(" ");
+      if (issueChips) html += '<div class="issue-chips">' + issueChips + "</div>";
+      html += '<ul class="ic-list">' + d.integrity_messages.map(function (m) {
+        return "<li>" + esc(m).replace(/\n/g, "<br>") + "</li>";
+      }).join("") + "</ul>";
+    }
+
+    // -- index inventory and index-driven counts vs full scan -------------
+    var fullRows = d.full_scan.ok ? d.full_scan.rows : null;
+    html += '<h4 class="repair-sub">索引清单与“走索引 / 绕开索引”行数对比</h4>';
+    html += '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+      "<th>索引</th><th>来源</th><th>唯一</th><th>定义 SQL</th><th>索引路径 COUNT(*)</th></tr></thead><tbody>";
+    if (!d.indexes.length) {
+      html += '<tr><td colspan="5" class="cell-note">该巡检表没有索引。</td></tr>';
+    }
+    d.indexes.forEach(function (idx, i) {
+      var c = d.index_counts[i] || {};
+      var countCell;
+      if (!c.usable) {
+        countCell = '<span class="status-bad">无法使用：' + esc(c.error || "未知错误") + "</span>";
+      } else if (fullRows !== null && c.rows !== fullRows) {
+        countCell = '<span class="status-bad">' + c.rows + " 行（比全表扫描少 " +
+          (fullRows - c.rows) + " 行，索引路径漏记录）</span>";
+      } else {
+        countCell = '<span class="status-ok">' + c.rows + " 行（与全表扫描一致）</span>";
+      }
+      if (c.note) countCell += '<div class="count-note">' + esc(c.note) + "</div>";
+      html += "<tr><td><code>" + esc(idx.name) + "</code></td>" +
+        "<td>" + esc(idx.origin_label) + "</td>" +
+        "<td>" + (idx.unique ? "是" : "否") + "</td>" +
+        '<td class="cell-note">' + esc(idx.sql || "（自动索引，定义由表结构固定）") + "</td>" +
+        "<td>" + countCell + "</td></tr>";
+    });
+    html += "</tbody></table></div>";
+
+    // -- shape (PK + columns), the fingerprint that repair must preserve ---
+    if (d.shape) {
+      html += '<h4 class="repair-sub">巡检表 <code>' + esc(d.shape.table) + "</code> 的主键与列（检修前后必须一致）</h4>";
+      html += '<p class="hint">主键：' +
+        (d.shape.pk_columns.length
+          ? d.shape.pk_columns.map(function (c) { return "<code>" + esc(c) + "</code>"; }).join("、")
+          : "无（" + (d.shape.without_rowid ? "WITHOUT ROWID 表" : "rowid 表") + "）") +
+        "；共 " + d.shape.columns.length + " 列。</p>";
+      html += '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+        "<th>#</th><th>列名</th><th>类型</th><th>NOT NULL</th><th>主键序号</th></tr></thead><tbody>" +
+        d.shape.columns.map(function (c) {
+          return "<tr><td>" + c.cid + "</td><td><code>" + esc(c.name) + "</code></td>" +
+            "<td>" + esc(c.type || "—") + "</td><td>" + (c.notnull ? "是" : "否") +
+            "</td><td>" + (c.pk ? c.pk : "—") + "</td></tr>";
+        }).join("") + "</tbody></table></div>";
+    }
+
+    // -- full scan streamed with NOT INDEXED -------------------------------
+    html += '<h4 class="repair-sub">绕开索引的全表扫描核对（NOT INDEXED，分批流式读取，不把整表装入内存）</h4>';
+    if (d.full_scan.ok) {
+      html += '<div class="issue-banner issue-ok"><div class="issue-title">✅ 全表可完整读取：' +
+        d.full_scan.rows + " 行，分 " + d.full_scan.batches + " 批读取</div>" +
+        '<p class="issue-msg">内容校验和 SHA-256：<code>' + esc(d.full_scan.checksum) +
+        "</code>；检修放行时必须与检修后再次扫描的结果完全一致。</p></div>";
+    } else {
+      html += '<div class="issue-banner issue-bad"><div class="issue-title">⛔ 巡检表读不全：' +
+        esc(d.full_scan.error || "未知错误") + "</div>" +
+        '<p class="issue-msg">在第 ' + d.full_scan.rows + " 行后扫描失败（已分 " + d.full_scan.batches +
+        " 批）。表页本身损坏时重建索引无法补回数据，检修将被拒绝并保留原恢复库。</p></div>";
+    }
+
+    $("repair-diagnosis").innerHTML = html;
+
+    if (data.previous_report) {
+      renderRepairResult(data.previous_report, true);
+    }
+  }
+
+  function gateRow(g) {
+    return '<li class="gate ' + (g.ok ? "gate-ok" : "gate-bad") + '"><span>' +
+      (g.ok ? "✅" : "⛔") + "</span><div><strong>" + esc(g.name) + "</strong>" +
+      '<div class="gate-detail">' + esc(g.detail) + "</div></div></li>";
+  }
+
+  function renderRepairResult(r, cached) {
+    var box = $("repair-result");
+    box.className = "";
+    var banner;
+    if (r.status === "repaired") {
+      banner = '<div class="issue-banner issue-ok"><div class="issue-title">✅ 检修副本通过全部放行检查，可以下载</div>' +
+        '<p class="issue-msg">副本已通过完整性检查、索引定义保留、巡检表主键/列一致、NOT INDEXED 全表扫描内容一致。</p></div>';
+    } else if (r.status === "not_needed") {
+      banner = '<div class="issue-banner issue-ok"><div class="issue-title">✅ 无需检修</div>' +
+        '<p class="issue-msg">' + esc(r.reason || "") + "</p></div>";
+    } else {
+      banner = '<div class="issue-banner issue-bad"><div class="issue-title">⛔ 检修失败，未生成可下载的检修副本</div>' +
+        '<p class="issue-msg">' + esc(r.reason || "未知原因") + "</p></div>";
+    }
+    var html = banner;
+    html += '<h4 class="repair-sub">重建步骤（全部发生在副本上）</h4><ul class="step-list">' +
+      (r.steps || []).map(function (s) {
+        return '<li class="' + (s.ok ? "status-ok" : "status-bad") + '">' +
+          (s.ok ? "✓" : "✗") + " <strong>" + esc(s.name) + "</strong> — " + esc(s.detail) + "</li>";
+      }).join("") + "</ul>";
+    if (r.gates && r.gates.length) {
+      html += '<h4 class="repair-sub">放行检查（任一不过即不可下载）</h4><ul class="gate-list">' +
+        r.gates.map(gateRow).join("") + "</ul>";
+    }
+    if (r.after && r.after.full_scan) {
+      var a = r.after.full_scan, b = r.before && r.before.full_scan;
+      html += '<p class="hint">检修后 NOT INDEXED 扫描：' +
+        (a.ok ? a.rows + " 行 / 校验和 <code>" + esc(a.checksum) + "</code>"
+              : '<span class="status-bad">' + esc(a.error) + "</span>") +
+        (b ? '（检修前：' + b.rows + ' 行 / <code>' + esc(b.checksum) + "</code>）" : "") + "</p>";
+    }
+    var actions = '<div class="preview-actions">';
+    if (r.status === "repaired" && r.download_url) {
+      actions += '<a class="btn btn-primary" href="' + r.download_url + '" download>⬇ 下载检修后的 SQLite 副本</a>';
+    }
+    actions += '<a class="link-btn" href="' + (r.recovered_download_url ||
+      ("/jobs/" + state.jobId + "/download/" + state.repairSeq)) +
+      '" download>下载未改动的原恢复库</a></div>';
+    html += actions;
+    if (cached) {
+      html = '<p class="hint">以下为该提交最近一次检修结果（页面刷新后从任务目录读取）：</p>' + html;
+    }
+    box.innerHTML = html;
+  }
+
+  $("repair-run-btn").addEventListener("click", async function () {
+    var seq = state.repairSeq;
+    if (!state.jobId || !seq) return;
+    var btn = $("repair-run-btn");
+    $("repair-error").textContent = "";
+    try {
+      var r = await postJSON("/api/jobs/" + state.jobId + "/repair/" + seq + "/run", null, btn);
+      renderRepairResult(r, false);
+      if (r.status === "repaired") toast("索引检修完成，副本已通过全部放行检查", "ok");
+      else if (r.status === "failed") toast("检修失败：" + (r.reason || ""), "error");
+      else toast(r.reason || "无需检修", "ok");
+    } catch (err) {
+      $("repair-error").textContent = err.message;
+      toast(err.message, "error");
+    }
+  });
 
   // --------------------------------------------------------------- preview
   function resetPreview() {

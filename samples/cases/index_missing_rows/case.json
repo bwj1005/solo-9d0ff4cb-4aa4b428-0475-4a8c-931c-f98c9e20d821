@@ -1,0 +1,18 @@
+{
+  "id": "index_missing_rows",
+  "title": "索引漏记录样例（重建索引可修复）",
+  "description": "提交 #2 的巡检时间索引叶子页少了一个单元格（WAL 已重新签名，逐帧校验仍通过）。完整性检查报 row 18 missing from index idx_inspection_time：全表扫描 18 行、走索引只有 17 行。在副本上重建索引并通过全部放行检查后可下载检修副本。",
+  "main_file": "main.db",
+  "wal_file": "crash.wal",
+  "story": "介质故障导致索引 b-tree 丢单元格，按索引查少记录",
+  "expected": {
+    "expected_commits": 2,
+    "expected_issue": null,
+    "recommended_commit": 2,
+    "recommended_rows": 18,
+    "expected_integrity_prefix": "row 18 missing from index idx_inspection_time",
+    "expected_full_scan_rows": 18,
+    "expected_indexed_rows": 17,
+    "expected_repair_status": "repaired"
+  }
+}

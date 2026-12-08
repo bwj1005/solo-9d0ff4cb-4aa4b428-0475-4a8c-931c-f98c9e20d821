@@ -171,5 +171,155 @@ class WebFlowTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/jobs/nope/analysis").status_code, 404)
 
 
+class IndexRepairFlowTests(unittest.TestCase):
+    """HTTP-level coverage of the diagnose / run / repaired-download routes."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        app.config["TESTING"] = True
+        cls.client = app.test_client()
+
+    def _sample_job(self, case_id: str) -> str:
+        resp = self.client.post(f"/api/sample/{case_id}")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()["job_id"]
+
+    def test_13_index_page_lists_repair_entry(self) -> None:
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.get_data(as_text=True)
+        self.assertIn("索引检修", html)
+        self.assertIn("repair-card", html)
+
+    def test_14_diagnose_missing_index_rows(self) -> None:
+        job_id = self._sample_job("index_missing_rows")
+        resp = self.client.get(f"/api/jobs/{job_id}/repair/2/diagnose")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        d = resp.get_json()["diagnosis"]
+        self.assertFalse(d["integrity_ok"])
+        self.assertTrue(any(
+            i["kind"] == "index_missing_row" and i["object"] == "idx_inspection_time"
+            for i in d["integrity_issues"]))
+        # NOT INDEXED full scan still sees all 18 rows; index paths see 17.
+        self.assertTrue(d["full_scan"]["ok"])
+        self.assertEqual(d["full_scan"]["rows"], 18)
+        self.assertIn(17, [c["rows"] for c in d["index_counts"]])
+        # Shape fingerprint is available for the release gates.
+        self.assertEqual(d["shape"]["pk_columns"], ["id"])
+        self.assertEqual(len(d["shape"]["columns"]), 8)
+
+    def test_15_repair_run_repairs_and_gates_download(self) -> None:
+        job_id = self._sample_job("index_missing_rows")
+        resp = self.client.post(f"/api/jobs/{job_id}/repair/2/run")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        r = resp.get_json()
+        self.assertEqual(r["status"], "repaired")
+        self.assertTrue(all(g["ok"] for g in r["gates"]))
+        self.assertEqual({g["name"] for g in r["gates"]},
+                         {"integrity", "index_defs", "table_shape", "scan_identity"})
+        self.assertEqual(r["download_url"],
+                         f"/jobs/{job_id}/repaired-download/2")
+
+        # The repaired artifact downloads and is a healthy standalone DB.
+        dl = self.client.get(f"/jobs/{job_id}/repaired-download/2")
+        self.assertEqual(dl.status_code, 200)
+        self.assertIn("repaired.sqlite",
+                      dl.headers.get("Content-Disposition", ""))
+        tmp = Path(tempfile.mkdtemp(prefix="wal-repair-dl-")) / "repaired.sqlite"
+        tmp.write_bytes(dl.data)
+        conn = sqlite3.connect(tmp)
+        try:
+            self.assertEqual(
+                conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM inspection_records "
+                             "INDEXED BY idx_inspection_time").fetchone()[0], 18)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE name='idx_inspection_time'"
+                ).fetchone()[0],
+                "CREATE INDEX idx_inspection_time ON inspection_records(inspect_time)")
+        finally:
+            conn.close()
+
+        # Re-running repair stays idempotent and keeps one artifact.
+        again = self.client.post(f"/api/jobs/{job_id}/repair/2/run").get_json()
+        self.assertEqual(again["status"], "repaired")
+        work = _TEST_DATA / "jobs" / job_id / "repaired" / "commit_2"
+        files = sorted(p.name for p in work.iterdir() if p.name != ".repair.lock")
+        self.assertEqual(files, ["commit_2_repaired.sqlite", "report.json"])
+
+        # The plain recovered download still serves the original (damaged) file.
+        plain = self.client.get(f"/jobs/{job_id}/download/2")
+        self.assertEqual(plain.status_code, 200)
+        plain_db = Path(tempfile.mkdtemp(prefix="wal-plain-")) / "plain.sqlite"
+        plain_db.write_bytes(plain.data)
+        pconn = sqlite3.connect(plain_db)
+        try:
+            self.assertNotEqual(
+                pconn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        finally:
+            pconn.close()
+
+    def test_16_unreadable_table_repair_fails_and_blocks_download(self) -> None:
+        job_id = self._sample_job("table_unreadable")
+
+        diag = self.client.get(
+            f"/api/jobs/{job_id}/repair/2/diagnose").get_json()["diagnosis"]
+        self.assertFalse(diag["full_scan"]["ok"])
+        self.assertIn("malformed", diag["full_scan"]["error"])
+
+        r = self.client.post(f"/api/jobs/{job_id}/repair/2/run").get_json()
+        self.assertEqual(r["status"], "failed")
+        self.assertIsNone(r["download_url"])
+        self.assertTrue(r["reason"])
+        # The failure reason is surfaced through a failing step too.
+        self.assertTrue(any(not s["ok"] for s in r["steps"]))
+
+        # No repaired file exists, so the guarded download returns 404.
+        self.assertEqual(
+            self.client.get(f"/jobs/{job_id}/repaired-download/2").status_code, 404)
+        # Only the report is stored; no candidate DB left behind (the process
+        # lock is an intentional artifact).
+        work = _TEST_DATA / "jobs" / job_id / "repaired" / "commit_2"
+        self.assertEqual(
+            sorted(p.name for p in work.iterdir() if p.name != ".repair.lock"),
+            ["report.json"])
+
+        # The old recovered library remains downloadable from the original link.
+        plain = self.client.get(f"/jobs/{job_id}/download/2")
+        self.assertEqual(plain.status_code, 200)
+        self.assertIn("commit02.sqlite",
+                      plain.headers.get("Content-Disposition", ""))
+
+    def test_17_healthy_commit_reports_not_needed(self) -> None:
+        job_id = self._sample_job("crash_delete_truncated")
+        r = self.client.post(f"/api/jobs/{job_id}/repair/2/run").get_json()
+        self.assertEqual(r["status"], "not_needed")
+        self.assertIsNone(r["download_url"])
+        self.assertEqual(
+            self.client.get(f"/jobs/{job_id}/repaired-download/2").status_code, 404)
+
+    def test_18_repair_unknown_commit_404(self) -> None:
+        job_id = self._sample_job("index_missing_rows")
+        self.assertEqual(
+            self.client.get(f"/api/jobs/{job_id}/repair/99/diagnose").status_code, 404)
+        self.assertEqual(
+            self.client.post(f"/api/jobs/{job_id}/repair/99/run").status_code, 404)
+
+    def test_19_repaired_download_unknown_job_404(self) -> None:
+        self.assertEqual(
+            self.client.get("/jobs/deadbeefdeadbeefdeadbeefdeadbeef/repaired-download/2"
+                            ).status_code, 404)
+
+    def test_20_diagnosis_is_cached_in_report_for_page_reload(self) -> None:
+        job_id = self._sample_job("index_missing_rows")
+        self.client.post(f"/api/jobs/{job_id}/repair/2/run")
+        diag_resp = self.client.get(
+            f"/api/jobs/{job_id}/repair/2/diagnose").get_json()
+        self.assertIsNotNone(diag_resp["previous_report"])
+        self.assertEqual(diag_resp["previous_report"]["status"], "repaired")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

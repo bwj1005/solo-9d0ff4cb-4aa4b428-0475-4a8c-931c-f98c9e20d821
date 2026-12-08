@@ -93,6 +93,37 @@
       <h2><span class="step-no">2</span>选择一笔“通过校验的完整提交”</h2>
       <p class="hint" id="commit-hint"></p>
       <div class="commit-list" id="commit-list"></div>
+      <p class="hint" style="margin-top:10px">
+        巡检恢复库可能出现“能读表、走索引却少记录”的情况：每张提交卡片上的
+        <strong>索引检修</strong>入口会在<strong>副本</strong>上做 SQLite 完整性检查并可重建索引，
+        全程不改动上传原件与原恢复库。
+      </p>
+    </section>
+
+    <section class="card" id="repair-card" hidden>
+      <h2><span class="step-no">2.5</span>索引检修（在副本上重建，原件不动）</h2>
+      <div id="repair-body">
+        <div class="repair-head" id="repair-head"></div>
+
+        <div class="repair-section">
+          <h3>① 完整性检查发现的问题（只读诊断，绕开索引核对巡检表）</h3>
+          <div id="repair-diagnosis"></div>
+        </div>
+
+        <div class="repair-section">
+          <h3>② 在副本上尝试重建索引</h3>
+          <p class="hint">
+            显式索引按 <code>sqlite_master</code> 中的原始定义 DROP + CREATE；
+            主键/唯一约束的自动索引无法删除，用 <code>REINDEX</code> 原位重建。
+            所有操作只发生在恢复库的副本上，原恢复库与上传原件保持原样。
+          </p>
+          <div class="form-actions">
+            <button type="button" class="btn btn-primary" id="repair-run-btn">在副本上重建索引并核对</button>
+            <span class="form-error" id="repair-error" role="alert"></span>
+          </div>
+          <div id="repair-result" class="hidden"></div>
+        </div>
+      </div>
     </section>
 
     <section class="card" id="preview-card">
@@ -150,6 +181,8 @@
           <li>按提交帧的库页数字段修正 SQLite 头页计数，并把文件格式版本从 WAL(2) 规范化为普通模式(1)。</li>
           <li>预览与下载指向同一个重建文件，保证“所见即所下”；下载文件通过 <code>PRAGMA integrity_check</code> 与行数核对。</li>
           <li>上传原件仅被读取字节，保存于任务目录，服务端从不用 SQLite 直接打开原件，避免触发其自动恢复/检查点。</li>
+          <li>索引检修只操作恢复库的<strong>副本</strong>：显式索引按原定义重建、自动索引 REINDEX；副本须通过完整性检查、
+            索引定义一致、巡检表主键与各列一致、且 <code>NOT INDEXED</code> 流式全表扫描结果与检修前一致，才提供下载。</li>
         </ul>
       </div>
     </div>

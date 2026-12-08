@@ -255,15 +255,99 @@ OK
 ```bash
 # 1) 生成/自检样例（系统 python3 即可，仅用标准库）
 python3 samples/make_samples.py
+python3 samples/make_repair_samples.py   # 迭代二：索引漏记录 / 表读不全样例
 
-# 2) 安装 Web 依赖并跑全部测试
-python3 -m venv .venv && . .venv/bin/activate
+# 2) 安装 Web 依赖并跑全部测试（迭代二后共 52 个）
+python3 -m venv .venv && . . .venv/bin/activate
 pip install -r requirements.txt
 python -m unittest discover -s tests -v
 
 # 3) 启动服务（Docker 或 gunicorn 二选一）
 docker compose up --build            # 或：gunicorn -w 2 -b 0.0.0.0:8000 app.server:app
 
-# 4) 另开终端跑 E2E
+# 4) 另开终端跑 E2E（20 项，含两条索引检修路径）
 bash tests/e2e_smoke.sh
+
+# 5) 可选：浏览器级 UI 核对（需 Node.js）
+cd tests && npm install && BASE_URL=http://127.0.0.1:8000 npm run test:ui
 ```
+
+---
+
+# 迭代二：索引检修入口（2026-12-08）
+
+## 9. 本轮要求与交付对照
+
+| 要求 | 交付物 | 验证 |
+| --- | --- | --- |
+| 给原网页加索引检修入口，值班员从提交列表打开检修 | 每张提交卡片右侧独立的“🛠 索引检修”按钮（`<div class="commit-row">` 包裹两个平级按钮，避免按钮嵌套），点击展开第 2.5 步检修卡片 | jsdom 浏览器级 24 项核对全过；`GET /` 含 `repair-card` |
+| 查看 SQLite 完整性检查发现的问题 | 诊断接口运行 `PRAGMA integrity_check`（最多保留 100 条），前端红色问题清单 + 结构化问题徽标（索引漏记录/索引条目数错误/表页损坏/其他） | 漏记录样例显示 `row 18 missing from index idx_inspection_time`；表损坏样例显示 `database disk image is malformed` |
+| 可在副本上尝试重建索引 | `repair_database()` 先复制恢复库到 `repaired/commit_<seq>/` 临时副本；显式索引按 `sqlite_master` 原始 SQL DROP+CREATE，主键/唯一自动索引 REINDEX；原恢复库与上传原件全程只读 | 单元测试断言副本路径与原文件不同、原文件损坏状态不变、无 `-wal` 旁车产生 |
+| 副本须通过完整性检查才能下载 | 放行门 1：检修后 `integrity_check` 恰为 `ok` | 两门损坏样例分别走到 repaired / failed；失败时下载路由 404 |
+| 保留原有索引定义 | 放行门 2：索引指纹 `(name, origin, unique, partial, sql)` 检修前后逐项相等；自动索引不允许 DROP，定义由表结构固定 | `test_repair_rebuilds_and_passes_all_gates` 断言 DDL 原样保留 |
+| 确认巡检表主键和各列与检修前一致 | 放行门 3：`PRAGMA table_info` 全列指纹（cid/name/type/notnull/default/pk）+ 主键列名 + WITHOUT ROWID 标记一致 | 两门样例均输出 `主键 ['id'] 与 8 个列定义…一致`；表损坏时 schema 仍可读但扫描门拦截 |
+| 核对巡检表时绕开索引、不把整表装入内存 | 所有巡检表读取使用 `SELECT * FROM t NOT INDEXED [ORDER BY rowid]`（WITHOUT ROWID 表退化为无序全扫描），`cursor.fetchmany(500)` 分批，内存中只保留一批 + 滚动 SHA-256；源码级测试保证该函数无 `fetchall` | `StreamingScanTests`：1507 行分 4 批、两次扫描校验和一致；EXPLAIN 显示 `SCAN` 不含 INDEX |
+| 巡检表读不全/检修失败时显示原因，旧恢复库仍可按原链接下载 | 扫描错误捕获为 `DatabaseError: ...` 显示在诊断红幅与失败步骤；失败不发布任何副本文件，`repaired-download` 返回 404；原 `/jobs/<id>/download/<seq>` 路由与文件完全不动 | E2E：表损坏样例 404 + 原链接 200；HTTP 测试断言工作目录只剩 `report.json` |
+| 上传主库和 WAL 保持原样 | 本轮新增代码只打开 `recovered/` 下的副本（诊断用 `mode=ro` URI，重建用副本可写连接且 `PRAGMA journal_mode=DELETE`），从不触碰 `original_main/original_wal` | E2E 原件 `cmp` 字节一致（沿用迭代一断言，本轮复跑通过） |
+| Docker Compose 启动、网页演示 | Dockerfile/compose 无需改动（新模块随 `COPY app` 进入镜像）；本机以与 compose 完全相同的 gunicorn 命令 `-w 2` 实测 | §10.2 实测；Docker 实跑限制同 §7.1 |
+| 试过索引漏记录和表读不全两种情形 | 两个新样例 + 单元/HTTP/E2E/UI 四层测试均覆盖两条路径 | §10 |
+| 写明实现、实测结果和余项 | 本章节 + README 更新 | — |
+
+## 10. 本轮实现与实测
+
+### 10.1 实现要点（`app/index_repair.py`，纯标准库）
+
+- **只读诊断 `diagnose_database()`**：以 `file:...?mode=ro` URI 打开恢复库（不会创建 `-wal`/`-shm`）。
+  产出五类信息：① `integrity_check` 原始消息与 `parse_integrity_issues()` 结构化分类
+  （正则识别 `row N missing from index X`、`wrong # of entries in index X`、页/树损坏）；
+  ② `PRAGMA index_list` + `sqlite_master` 得到索引指纹（含 `origin=c/u`、唯一、partial、原始 DDL）；
+  ③ `PRAGMA table_info` 得到巡检表列/主键指纹并识别 WITHOUT ROWID；
+  ④ `stream_full_scan()` 用 `NOT INDEXED` 强制全表扫描、`fetchmany(500)` 分批，
+  对每行规范编码喂给滚动 SHA-256，内存峰值与表大小无关；
+  ⑤ 每个索引一条 `INDEXED BY` 计数，与全表扫描行数对比暴露“索引路径漏记录”，
+  并通过 EXPLAIN QUERY PLAN 注明优化器实际选用的索引（存在更小覆盖索引时优化器不一定用指定索引，
+  具体损坏对象以完整性检查条目为准——这是 SQLite 规划器的真实行为，UI 如实标注）。
+- **副本重建 `repair_database()`**：先诊断；全表扫描不可读时立即判定失败但仍尝试重建以收集错误信息。
+  健康库返回 `not_needed` 且不落盘任何文件。否则复制恢复库 → 临时副本上逐索引重建
+  （显式：`DROP INDEX` + 执行原 DDL；自动：`REINDEX 名称`），任何一步失败即整体失败、删除临时副本。
+- **四道放行门**（全部通过才 `tmp.replace()` 原子发布 `commit_<seq>_repaired.sqlite`）：
+  integrity / index_defs / table_shape / scan_identity（检修后扫描行数与内容 SHA-256 必须等于检修前）。
+  报告（步骤、门结果、前后诊断快照）写入 `report.json`，页面刷新后仍能展示上次结果。
+- **服务端路由（`app/server.py`）**：新增
+  `GET .../repair/<seq>/diagnose`、`POST .../repair/<seq>/run`、
+  `GET /jobs/<id>/repaired-download/<seq>`（仅当报告状态为 `repaired` 且文件存在，否则 404）。
+  job_id 白名单、提交序号合法性等校验与既有路由一致；多 worker 安全（状态全在共享磁盘）。
+  并发安全：同一提交的检修在 `repaired/commit_<seq>/.repair.lock` 上用 `fcntl.flock` 串行化，
+  每次尝试使用带 UUID 的唯一临时副本名（`.name.<uuid>.tmp`），发布走原子 `replace()`，
+  并在开工时清扫崩溃遗留的临时副本——已用 4 线程并发检修测试与双 worker HTTP 并发实测验证。
+- **前端（无构建步骤）**：提交卡片改为 wrapper + 两个平级按钮；检修卡片含诊断区
+  （完整性问题清单与徽标、索引对比表、主键/列指纹表、NOT INDEXED 扫描结论）、
+  重建按钮与结果区（步骤列表、四个放行门、检修后/前扫描校验和对比、条件出现的检修副本下载按钮、
+  始终存在的原恢复库下载链接）。
+
+### 10.2 实测结果（本机，SQLite 3.40.1，gunicorn 2 worker 同 compose 入口）
+
+- 样例生成器 `python3 samples/make_repair_samples.py` 两个案例自检全 `[OK]`：
+  重签 WAL 后逐帧校验仍通过（`issue=None`），但库内分别呈现索引漏记录与表页损坏。
+- 全量自动化：`python -m unittest discover -s tests` → **52 个测试全部通过**
+  （迭代一 28 个 + 本轮 16 个 `test_index_repair.py`（含 4 线程并发检修）+ 8 个检修 HTTP 用例）。
+- 真实 HTTP E2E：`bash tests/e2e_smoke.sh` → **20 项断言全部 PASS**，含：
+  漏记录样例诊断（18 vs 17）→ 检修四门全过 → 检修副本下载后 `integrity_check=ok`、
+  走索引 18 行、DDL 原样；原恢复库链接仍返回**未改动的损坏文件**；
+  表读不全样例诊断报 malformed → 检修 failed、无下载地址、`repaired-download` 返回 404、
+  工作目录仅剩 `report.json`、原恢复库链接 200。
+- 浏览器级核对（jsdom 驱动真实页面与 app.js，桥接 Node fetch 打 gunicorn）：
+  `tests/ui_repair_check.mjs` → **24/24 PASS**，覆盖按钮结构（无嵌套 button）、
+  诊断渲染、两门路径的成功/失败横幅、下载链接出现条件、预览功能不受影响。
+- 原件保护复跑：E2E 中 `cmp` 上传原件与回下载文件字节一致；任务目录下未产生原件旁车文件。
+
+### 10.3 本轮余项（在 §7 基础上补充）
+
+1. Docker 守护进程仍不可用（同 §7.1），compose 未在本沙箱实跑；新模块无新依赖、
+   无新环境变量，镜像构建路径（`COPY app ./app`）自动包含，启动命令不变。
+2. `INDEXED BY` 的计数是“索引路径整体”体检：当存在更小覆盖索引时 SQLite 可能不使用被点名的索引，
+   因此精确损坏对象依赖 `integrity_check` 的结构化条目（UI 已同时展示两者并注明规划器选择）。
+3. 检修只修复**索引类**逻辑损坏；表 b-tree 页/记录页本身损坏时按要求拒绝放行——
+   这类场景需要页级记录抢救（超出本轮范围），页面会明确提示原因并保留原恢复库。
+4. 流式扫描批次大小固定 500 行；超大行（如巨大 BLOB）单行仍会瞬时驻留内存，
+   必要时可改为按字节预算动态调整批次。

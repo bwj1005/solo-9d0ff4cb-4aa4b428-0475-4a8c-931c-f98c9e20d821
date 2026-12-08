@@ -1,0 +1,16 @@
+{
+  "id": "table_unreadable",
+  "title": "巡检表读不全样例（索引重建无法修复）",
+  "description": "提交 #2 的巡检表根页页类型被改成非法值（WAL 已重新签名，逐帧校验仍通过）。完整性检查与绕开索引的全表扫描均报 database disk image is malformed；重建索引不能修复表页，检修以明确原因失败，旧恢复库仍按原链接下载。",
+  "main_file": "main.db",
+  "wal_file": "crash.wal",
+  "story": "表 b-tree 根页损坏，整表无法完整读取",
+  "expected": {
+    "expected_commits": 2,
+    "expected_issue": null,
+    "recommended_commit": 2,
+    "recommended_rows": 18,
+    "expected_scan_error": "database disk image is malformed",
+    "expected_repair_status": "failed"
+  }
+}
